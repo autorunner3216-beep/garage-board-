@@ -746,7 +746,7 @@
 
     // ── APP_VERSION: 旧コード判定用 ──
     // 次回データ消失時にF12コンソールでこのバージョンが出ていなければ旧キャッシュが原因
-    var APP_VERSION = '20260413a';
+    var APP_VERSION = '20261001a'; // 物品リスト消失対策
     console.info('🔖 [APP_VERSION] ' + APP_VERSION + ' loaded at ' + new Date().toISOString());
   </script>
 </head>
@@ -3650,6 +3650,20 @@ react-dom/cjs/react-dom-client.production.js:
         return window.loadFromDb('garage_salesitems', DEFAULT_ITEMS)
       });
       const saveItems = v => { setItems(v); window.saveToDb('garage_salesitems', v); };
+      // [物品消失対策] Firebaseから最新リストを受け取るまで編集をロックする
+      //  （古いlocalStorageのリストで上書きしてしまうのを防ぐ）
+      const fbAvailable = typeof window.fbOn === 'function';
+      const [itemsSynced,   setItemsSynced]   = useState(!fbAvailable);
+      const [targetsSynced, setTargetsSynced] = useState(!fbAvailable);
+      const salesSynced = itemsSynced && targetsSynced;
+      const guardSync = () => {
+        if (salesSynced) return true;
+        alert("物品リストをサーバーから読み込み中です。\n数秒待ってからもう一度操作してください。\n（オフラインの間は物品の編集はできません）");
+        return false;
+      };
+      // 物品名の表記ゆれ対策（全角/半角・前後の空白をそろえる）
+      const normItem = s => String(s||"").normalize("NFKC").replace(/\s+/g," ").trim();
+      const itemKey  = s => normItem(s).replace(/\s/g,"").toLowerCase();
       // Firebaseキーに使えない文字を変換するヘルパー
       const toFbKey = s => s.replace(/\./g,'_dot_').replace(/#/g,'_hash_').replace(/\$/g,'_dollar_').replace(/\//g,'_slash_').replace(/\[/g,'_lb_').replace(/\]/g,'_rb_');
       const fromFbKey = s => s.replace(/_dot_/g,'.').replace(/_hash_/g,'#').replace(/_dollar_/g,'$').replace(/_slash_/g,'/').replace(/_lb_/g,'[').replace(/_rb_/g,']');
@@ -3668,7 +3682,16 @@ react-dom/cjs/react-dom-client.production.js:
       React.useEffect(() => {
         if (typeof window.fbOn !== 'function') return;
         window.fbOn('garage_salesitems', function(val) {
-          if (Array.isArray(val)) setItems(val);
+          // 配列/オブジェクトどちらの形式でも受け取る（空要素は除外）
+          let arr = null;
+          if (Array.isArray(val)) arr = val.filter(Boolean);
+          else if (val && typeof val === 'object') arr = Object.values(val).filter(Boolean);
+          if (arr && arr.length) {
+            setItems(arr);
+            // 最新リストをlocalStorageにも書き戻す（次回起動時に古いリストを出さない）
+            try { localStorage.setItem('garage_salesitems', JSON.stringify(arr)); } catch {}
+          }
+          setItemsSynced(true);
         });
         window.fbOn('garage_item_targets', function(val) {
           if (val && typeof val === 'object') {
@@ -3676,7 +3699,9 @@ react-dom/cjs/react-dom-client.production.js:
             const restored = {};
             Object.keys(val).forEach(k => { restored[fromFbKey(k)] = val[k]; });
             setItemTargets(restored);
+            try { localStorage.setItem('garage_item_targets', JSON.stringify(restored)); } catch {}
           }
+          setTargetsSynced(true);
         });
         return () => { ['garage_salesitems','garage_item_targets'].forEach(window.fbOff); };
       }, []);
@@ -3684,6 +3709,90 @@ react-dom/cjs/react-dom-client.production.js:
       const [targetDraftItem, setTargetDraftItem] = useState("");
       const [editingItem, setEditingItem] = useState(null);
       const [itemDraft,   setItemDraft]   = useState("");
+      const [addingItem,  setAddingItem]  = useState(false);
+      const [newItemDraft, setNewItemDraft] = useState("");
+      const [mergeTo,     setMergeTo]     = useState({}); // 未登録名 → まとめ先
+      const cancelEditRef = useRef(false); // Escでキャンセルした時は確定しない
+
+      // 過去に使われた物品名（販売記録・目標）
+      const historyNames = () => {
+        const set = new Set();
+        (salesRecords||[]).forEach(r => { if (r.item) set.add(r.item); });
+        Object.keys(itemTargets||{}).forEach(k => set.add(k));
+        return Array.from(set);
+      };
+      const recCount = name => (salesRecords||[]).filter(r => r.item === name).length;
+      // 入力名を決める：リスト内の重複は拒否、過去の記録に同じ名前（表記ゆれ含む）があればその表記を使う
+      const resolveItemName = (raw, selfName) => {
+        const n = normItem(raw);
+        if (!n) return null;
+        const k = itemKey(n);
+        const dup = items.find(x => x !== selfName && itemKey(x) === k);
+        if (dup) { alert(`「${dup}」は既に物品リストにあります。\n同じ物品を2つ登録すると集計が分かれてしまうため、追加できません。`); return null; }
+        const hist = historyNames().find(x => x !== selfName && itemKey(x) === k);
+        return hist || n;
+      };
+      const commitAddItem = () => {
+        setAddingItem(false);
+        if (!guardSync()) return;
+        const name = resolveItemName(newItemDraft, null);
+        setNewItemDraft("");
+        if (!name) return;
+        saveItems([...items, name]);
+      };
+      const commitRenameItem = (orig) => {
+        setEditingItem(null);
+        if (!guardSync()) return;
+        const name = resolveItemName(itemDraft, orig);
+        if (!name || name === orig) return;
+        // 位置ではなく名前で探す（編集中に他の端末で並びが変わっても別の物品を上書きしない）
+        const idx = items.indexOf(orig);
+        if (idx < 0) { alert(`「${orig}」が見つかりません。他の端末で変更された可能性があります。`); return; }
+        const n = [...items]; n[idx] = name;
+        const cnt = recCount(orig);
+        let carry = false;
+        if (cnt > 0) {
+          carry = confirm(`「${orig}」→「${name}」に名前を変更します。\n\n過去の販売記録 ${cnt}件の物品名も書き換えますか？\n\nOK：書き換える（同じ商品の名前の修正）\nキャンセル：書き換えない（別の商品に入れ替え）`);
+        }
+        saveItems(n);
+        if (carry) {
+          saveSalesRecords((salesRecords||[]).map(r => r.item === orig ? {...r, item: name} : r));
+          if (orig in itemTargets) {
+            const v = {...itemTargets};
+            if (!(name in v)) v[name] = v[orig];
+            delete v[orig];
+            saveItemTargets(v);
+          }
+        }
+      };
+      const removeLastItem = () => {
+        if (!guardSync() || items.length <= 1) return;
+        const last = items[items.length-1];
+        const cnt = recCount(last);
+        if (!confirm(`「${last}」を物品リストから外しますか？\n\n販売記録（${cnt}件）と目標は消えません。\n同じ名前で追加し直すと集計は元に戻ります。`)) return;
+        saveItems(items.slice(0,-1));
+      };
+      const mergeItemName = (from, to) => {
+        if (!guardSync() || !to || from === to) return;
+        const cnt = recCount(from);
+        const qty = (salesRecords||[]).filter(r => r.item === from).reduce((a,r) => a+(r.qty||0), 0);
+        if (!confirm(`「${from}」の販売記録 ${cnt}件（${qty}個）を「${to}」にまとめます。\nよろしいですか？`)) return;
+        saveSalesRecords((salesRecords||[]).map(r => r.item === from ? {...r, item: to} : r));
+        if (from in itemTargets) {
+          const v = {...itemTargets};
+          if (!v[to] && v[from]) v[to] = v[from];
+          delete v[from];
+          saveItemTargets(v);
+        }
+      };
+      const restoreItemName = (name) => {
+        if (!guardSync()) return;
+        if (items.some(x => itemKey(x) === itemKey(name))) {
+          alert("似た名前の物品が既にリストにあります。「まとめる」を使ってください。");
+          return;
+        }
+        saveItems([...items, name]);
+      };
 
       // 月選択
       const now = new Date();
@@ -3836,13 +3945,13 @@ react-dom/cjs/react-dom-client.production.js:
                 editingItem===ci
                 ? React.createElement('input',{key:ci,autoFocus:true,value:itemDraft,
                     onChange:e=>setItemDraft(e.target.value),
-                    onBlur:()=>{const n=[...items];n[ci]=itemDraft.trim()||it;saveItems(n);setEditingItem(null);},
-                    onKeyDown:e=>{if(e.key==="Enter"){const n=[...items];n[ci]=itemDraft.trim()||it;saveItems(n);setEditingItem(null);}if(e.key==="Escape")setEditingItem(null);},
+                    onBlur:()=>{ if(cancelEditRef.current){cancelEditRef.current=false;setEditingItem(null);return;} commitRenameItem(it); },
+                    onKeyDown:e=>{if(e.key==="Enter"){e.currentTarget.blur();}if(e.key==="Escape"){cancelEditRef.current=true;e.currentTarget.blur();}},
                     style:{width:90,fontSize:10,background:"#0a1628",border:`1px solid ${iColor(ci)}88`,borderRadius:5,color:"#e2e8f0",padding:"2px 6px",outline:"none"}})
 : React.createElement('div',{key:ci,
                     style:{display:"flex",flexDirection:"column",alignItems:"center",gap:1,
                       background:iColor(ci)+"12",border:"1px solid "+iColor(ci)+"44",borderRadius:6,padding:"3px 8px"}},
-                    React.createElement('span',{onClick:()=>{setEditingItem(ci);setItemDraft(it);},
+                    React.createElement('span',{onClick:()=>{ if(!guardSync()) return; setEditingItem(ci);setItemDraft(it);},
                       style:{fontSize:10,color:iColor(ci),cursor:"pointer",whiteSpace:"nowrap"}},it," ✎"),
                     editingTarget===ci
                       ? React.createElement('input',{autoFocus:true,value:targetDraftItem,
@@ -3850,16 +3959,64 @@ react-dom/cjs/react-dom-client.production.js:
                           onBlur:()=>{ const v={...itemTargets}; v[it]=parseInt(targetDraftItem)||0; saveItemTargets(v); setEditingTarget(null); },
                           onKeyDown:e=>{ if(e.key==="Enter"){ const v={...itemTargets}; v[it]=parseInt(targetDraftItem)||0; saveItemTargets(v); setEditingTarget(null); } if(e.key==="Escape") setEditingTarget(null); },
                           style:{width:44,fontSize:9,textAlign:"center",background:"#0a1628",border:"1px solid "+iColor(ci)+"88",borderRadius:4,color:"#e2e8f0",padding:"1px 4px",outline:"none"}})
-                      : React.createElement('span',{onClick:()=>{ setEditingTarget(ci); setTargetDraftItem(String(itemTargets[it]||0)); },
+                      : React.createElement('span',{onClick:()=>{ if(!guardSync()) return; setEditingTarget(ci); setTargetDraftItem(String(itemTargets[it]||0)); },
                           style:{fontSize:9,color:"#64748b",cursor:"pointer"}},
                           "目標: ",React.createElement('span',{style:{color:iColor(ci),fontWeight:700}},itemTargets[it]||0))
                   )
               )
-              , React.createElement('button',{onClick:()=>{const n=[...items,"新項目"];saveItems(n);setEditingItem(n.length-1);setItemDraft("新項目");},
-                style:{fontSize:10,color:"#3b82f6",background:"transparent",border:"1px solid #3b82f644",borderRadius:5,padding:"2px 7px",cursor:"pointer"}},"+")
-              , items.length>1&&React.createElement('button',{onClick:()=>saveItems(items.slice(0,-1)),
-                style:{fontSize:10,color:"#ef4444",background:"transparent",border:"1px solid #ef444444",borderRadius:5,padding:"2px 7px",cursor:"pointer"}},"−")
+              , addingItem
+                ? React.createElement('input',{autoFocus:true,value:newItemDraft,placeholder:"物品名を入力",
+                    onChange:e=>setNewItemDraft(e.target.value),
+                    onBlur:()=>{ if(cancelEditRef.current){cancelEditRef.current=false;setNewItemDraft("");setAddingItem(false);return;} commitAddItem(); },
+                    onKeyDown:e=>{if(e.key==="Enter"){e.currentTarget.blur();}if(e.key==="Escape"){cancelEditRef.current=true;e.currentTarget.blur();}},
+                    style:{width:110,fontSize:10,background:"#0a1628",border:"1px solid #3b82f688",borderRadius:5,color:"#e2e8f0",padding:"2px 6px",outline:"none"}})
+                : React.createElement('button',{onClick:()=>{ if(!guardSync()) return; setNewItemDraft(""); setAddingItem(true); },
+                    title:"物品を追加",
+                    style:{fontSize:10,color:"#3b82f6",background:"transparent",border:"1px solid #3b82f644",borderRadius:5,padding:"2px 7px",cursor:"pointer",opacity:salesSynced?1:.4}},"+")
+              , items.length>1&&React.createElement('button',{onClick:removeLastItem,
+                title:"最後の物品をリストから外す",
+                style:{fontSize:10,color:"#ef4444",background:"transparent",border:"1px solid #ef444444",borderRadius:5,padding:"2px 7px",cursor:"pointer",marginLeft:10,opacity:salesSynced?1:.4}},"−")
+              , !salesSynced&&React.createElement('span',{style:{fontSize:9,color:"#f59e0b",marginLeft:4}},"⟳ サーバーと同期中…")
             )
+
+            /* [物品消失対策] 物品リストにない販売記録の警告 */
+            , salesSynced && (()=>{
+              const orphan = {};
+              (salesRecords||[]).forEach(r=>{
+                if(!r.item || items.includes(r.item)) return;
+                if(!orphan[r.item]) orphan[r.item]={all:0,month:0};
+                orphan[r.item].all += r.qty||0;
+              });
+              monthRecs.forEach(r=>{ if(orphan[r.item]) orphan[r.item].month += r.qty||0; });
+              const names = Object.keys(orphan);
+              if(!names.length) return null;
+              return React.createElement('div',{style:{background:"#1f1405",border:"1px solid #f59e0b55",borderRadius:10,padding:"10px 12px",marginBottom:12}}
+                , React.createElement('div',{style:{fontSize:11,fontWeight:700,color:"#fbbf24",marginBottom:2}},"⚠ 物品リストにない販売記録があります")
+                , React.createElement('div',{style:{fontSize:9,color:"#a16207",marginBottom:8}},"この記録は下の集計表の列に出ていません。リストに戻すか、正しい物品にまとめてください。")
+                , names.map(nm=>{
+                  const similar = items.find(x=>itemKey(x)===itemKey(nm));
+                  const target = mergeTo[nm] !== undefined ? mergeTo[nm] : (similar||"");
+                  const btn = {fontSize:10,fontWeight:700,borderRadius:6,padding:"4px 10px",cursor:"pointer",whiteSpace:"nowrap"};
+                  return React.createElement('div',{key:nm,style:{display:"flex",flexWrap:"wrap",alignItems:"center",gap:6,padding:"6px 0",borderTop:"1px solid #f59e0b22"}}
+                    , React.createElement('div',{style:{flex:"1 1 160px",minWidth:0}}
+                      , React.createElement('div',{style:{fontSize:11,color:"#fde68a",fontWeight:700,whiteSpace:"pre"}},"「"+nm+"」")
+                      , React.createElement('div',{style:{fontSize:9,color:"#a16207"}},
+                          "今月 "+orphan[nm].month+"個 / 全期間 "+orphan[nm].all+"個",
+                          similar ? "　※「"+similar+"」と表記ゆれ（全角/半角・空白など）" : "")
+                    )
+                    , React.createElement('button',{onClick:()=>restoreItemName(nm),
+                        style:{...btn,background:"transparent",border:"1px solid #f59e0b66",color:"#fbbf24"}},"リストに戻す")
+                    , React.createElement('select',{value:target,onChange:e=>{const v=e.target.value;setMergeTo(p=>({...p,[nm]:v}));},
+                        style:{fontSize:10,background:"#070c14",border:"1px solid #1e293b",borderRadius:6,color:"#e2e8f0",padding:"3px 6px",colorScheme:"dark",maxWidth:140}}
+                      , React.createElement('option',{value:""},"まとめ先を選ぶ")
+                      , items.map(it=>React.createElement('option',{key:it,value:it},it))
+                    )
+                    , React.createElement('button',{onClick:()=>mergeItemName(nm,target),disabled:!target,
+                        style:{...btn,border:"none",background:target?"#b45309":"#1e293b",color:target?"#fff":"#475569",cursor:target?"pointer":"default"}},"まとめる")
+                  );
+                })
+              );
+            })()
 
             /* 販売登録フォーム（インライン） */
             , showForm && React.createElement('div',{style:{background:"#07111e",border:"1px solid #1e3a5f",borderRadius:10,padding:"14px 16px",marginBottom:12}}
