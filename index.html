@@ -412,6 +412,58 @@
         いずれも「入庫ドラッグの誤起動を止める」だけで、ピット切替・札ドラッグ・リサイズ・
         ROLE配置・入庫機能には影響しない。該当コメント [FIX 2026-06-06b]。
 
+[BUG-23] BPボードの入庫札がボードから消える（2026-11-28・2日間で2件発生）
+  症状: 登録済みの札がガント（月間ボード）から見えなくなる。
+  原因: FIX-07 で入れた「日付変更時に選択中ストールが埋まっていたら自動クリア」が、
+        ストールを無言で空にする一方、保存時の必須チェックにストールが含まれていなかった。
+        さらにストール空の札は保存時の重複チェックも素通りするため、そのまま保存できてしまう。
+        ガントは j.stall === stall.id の札しか描画しないので、ストール空の札はどの行にも出ない
+        （データは bp_jobs に残っている。リスト表示／俯瞰表示には出る）。
+        特に、前の札と同じ日で接している札（前の完成予定日＝この札の入庫日。ドラッグでは置ける）
+        は、モーダルの判定だけ「同日も重複」と厳しいため、日付を1日変えただけで必ず発生した。
+        再現確認済み（完成予定日を1日延長して保存 → 札がボードから消える）。
+  修正: ① BPJobModal の trySave にストール必須チェックを追加（未選択・削除済みストールは保存不可）
+        ② ストール未選択時にモーダル内へ赤い警告を表示
+        ③ BPBoard に「ボードに表示されていない札」救済表示を追加（左下・表示のみ）。
+           タップで編集モーダルが開き、ストールを選び直して保存するとボードに戻る。
+           すでに消えている札・ストール削除で行を失った札もここに出る。
+        いずれも入力チェックと表示のみで、データの変換・削除・自動書き換えは行っていない。
+  マーカー: コード内 [BUG-23]
+
+[BUG-23b] BPボードの入庫札がデータごと消える（他PCの追加を古い配列で上書き）（2026-11-28・ユーザー承認済み）
+  原因: bp_jobs は毎回「配列全体」を上書き保存しており、次の経路で他PCが追加した札を消し得た。
+        a. 札をクリックしただけ（動かさなくても）で mouseup 時に配列全体を保存していた
+           （ドラッグ確定処理 onUp の saveToDb。_bpFirebaseReady ガードも通っていなかった）
+        b. fbSet の遅延（400ms）中に他PCの追加を受信しても、遅延前の古い配列で上書きしていた
+        c. オフライン／スリープ復帰直後の操作が、再接続時に古い配列で上書きし得た（コード上の推定）
+        d. bp_jobs の受信が Array.isArray のみ（BUG-20 修正A・D が bp_jobs には未適用だった）
+        e. 受信直後200msの保存を無言で捨てていた（_bpFbIncoming 判定。登録したつもりの札が残らない）
+        再現確認済み（a+b: 別PCの追加から0.1秒後に既存札をクリック → 追加札がサーバーから消える）。
+  修正: ・fbArrayPatch(key, patch, source) を新設（Firebase層）。サーバー上の最新の配列に対し、
+          変更した札だけをトランザクションで適用する（BUG-22 の fbSetChild と同じ考え方。
+          配列形式は変えていないので既存データの変換は不要）。
+          空配列になる書き込みのブロック、他PCが削除済みの札を復活させない、を含む。
+        ・saveBpJobs: 呼び出し側は従来どおり新しい配列を渡す。内部で変更前(bpJobs)と比較し、
+          追加・変更・削除した札だけを fbArrayPatch に渡す。保存できたかを true/false で返す。
+        ・ドラッグ確定(onUp): 実際に動かした札だけを差分保存。クリックのみ・初回受信前は書かない。
+        ・受信リスナー: オブジェクト形式・欠番(null)入り配列に対応。null/空受信で画面を空にしない。
+        ・_bpFbIncoming による保存破棄を廃止（変数と受信時のセットは残してある）。
+        ・初回受信前で保存できなかったときは画面にメッセージを出し、モーダルは閉じない。
+  注意: ・bp_jobs へ配列全体を書く処理（saveToDb('bp_jobs', ...) / fbSet('bp_jobs', ...)）を
+          新しく足さないこと。足すと a〜c が再発する。必ず saveBpJobs か fbArrayPatch を通す。
+        ・旧バージョンを開いたままのPCは配列全体の上書きを続ける。全PCで再読み込みが必要
+          （コンソールの APP_VERSION が 20261128b 以降であること）。
+        ・bp_completed_log（引渡完了ログ）は従来どおり配列全体の保存のまま（今回は対象外）。
+  マーカー: コード内 [BUG-23]（fbArrayPatch / saveBpJobs / onUp / fbOn('bp_jobs')）
+
+[FIX-13] BPモーダルの重複判定をドラッグと同じ基準に統一（2026-11-28・ユーザー承認済み）
+  内容: モーダル側だけ「同じ日で接する札も重複」(j.outDate >= 入庫日) と判定していたのを、
+        ドラッグ移動・空きクリック登録と同じ「同じ日で接するのはOK」(j.outDate > 入庫日) に変更。
+        該当4箇所: ストール選択の空き表示(isBusy)／入庫日変更時の自動クリア／
+        完成予定日変更時の自動クリア／保存時(onSave)の重複チェック。
+  理由: ドラッグでは置ける並び（前の完成予定日＝次の入庫日）が、モーダルでは保存できず、
+        日付を触るとストールが外れていた（BUG-23 の主因）。
+
 ==============================================================
 -->
 <meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
@@ -707,6 +759,77 @@
       return true;
     };
 
+    // ── [BUG-23] 配列キーの「変更した要素だけ」をトランザクションで反映する ──
+    // 配列全体を set() で上書きすると、他PCが直前に追加した要素を「このPCの古い配列」で
+    // 消してしまう（last-write-wins）。この関数は「サーバー上の最新の配列」を読み、
+    // そこへ変更分だけを適用して書き戻す（Firebase transaction = 途中で他PCが書いたら自動でやり直す）。
+    //   patch = { upserts:[要素...], addIds:[新規追加するid...], removeIds:[削除するid...] }
+    //   ・upserts: サーバーに同じ id があれば置き換える
+    //   ・サーバーに無い id は addIds に含まれるときだけ追加（他PCが削除済みの要素を復活させない）
+    //   ・removeIds: その id の要素だけを取り除く（利用者が削除・完了操作をした要素のみ）
+    //   ・結果が空配列になる書き込みはブロック（fbSafeWrite と同じ保護）
+    //   ・変更していない要素には一切触れない
+    window.fbArrayPatch = function(key, patch, source) {
+      source = source || 'unknown';
+      if (_PROTECTED_ARRAY_KEYS.indexOf(key) === -1) {
+        console.error('🚨 [' + key + ' patch BLOCKED] reason=not_protected_array_key source=' + source);
+        return false;
+      }
+      patch = patch || {};
+      var upserts;
+      try { upserts = JSON.parse(JSON.stringify(patch.upserts || [])); } // undefined を含むとFirebaseが例外を出すため除去
+      catch (e) { console.error('🚨 [' + key + ' patch BLOCKED] reason=serialize_failed source=' + source, e); return false; }
+      upserts = upserts.filter(function(u){ return u && typeof u === 'object' && u.id != null; });
+      var addIds = {}, removeIds = {}, removeCount = 0;
+      (patch.addIds || []).forEach(function(id){ if (id != null) addIds[String(id)] = true; });
+      (patch.removeIds || []).forEach(function(id){ if (id != null && !removeIds[String(id)]) { removeIds[String(id)] = true; removeCount++; } });
+      var hasAdd = upserts.some(function(u){ return addIds[String(u.id)]; });
+      if (upserts.length === 0 && removeCount === 0) return false;
+      try {
+        db.ref('garage/' + key).transaction(function(cur) {
+          if (cur === null || cur === undefined) {
+            // このPCに最新データのキャッシュが無いときの初回呼び出し。
+            // null をそのまま返すと、サーバーに実データがあれば Firebase がその値で再実行する
+            // （サーバーも本当に空なら何も変わらない）。新規追加があるときだけ先へ進む
+            if (!hasAdd) return null;
+          }
+          var arr = Array.isArray(cur) ? cur
+                  : (cur && typeof cur === 'object') ? Object.values(cur)
+                  : [];
+          arr = arr.filter(function(x){ return x && typeof x === 'object'; });
+          var next = arr.filter(function(x){ return !(x.id != null && removeIds[String(x.id)]); });
+          upserts.forEach(function(u){
+            var idx = -1;
+            for (var i = 0; i < next.length; i++) {
+              if (next[i].id != null && String(next[i].id) === String(u.id)) { idx = i; break; }
+            }
+            if (idx !== -1) next[idx] = u;
+            else if (addIds[String(u.id)]) next.push(u);
+            // else: 既存要素の更新なのにサーバーに無い ＝ 他PCが削除済み → 復活させない
+          });
+          if (next.length === 0) {
+            console.error('🚨 [' + key + ' patch BLOCKED] reason=empty_result source=' + source);
+            return; // undefined を返す＝トランザクション中止（何も書かない）
+          }
+          return next;
+        }, function(err, committed, snap) {
+          if (err) {
+            console.error('🚨 [' + key + ' patch FAILED] source=' + source, err);
+          } else if (committed) {
+            var v = snap && typeof snap.val === 'function' ? snap.val() : null;
+            var cnt = Array.isArray(v) ? v.length : (v && typeof v === 'object') ? Object.keys(v).length : 0;
+            console.info('✅ [' + key + ' patch] count=' + cnt + ' upsert=' + upserts.length + ' remove=' + removeCount + ' source=' + source);
+          } else {
+            console.warn('⚠️ [' + key + ' patch] 書き込みなし（中止） source=' + source);
+          }
+        }, true);
+        return true;
+      } catch (e) {
+        console.error('🚨 [' + key + ' patch] 例外 source=' + source, e);
+        return false;
+      }
+    };
+
     // ── saveToDb: localStorage + Firebase を同時に保存する統一関数 ──
     // 使い方: window.saveToDb('garage_jobs', jobs)
     // ・localStorage への書き込み（オフライン時のキャッシュ）
@@ -746,7 +869,7 @@
 
     // ── APP_VERSION: 旧コード判定用 ──
     // 次回データ消失時にF12コンソールでこのバージョンが出ていなければ旧キャッシュが原因
-    var APP_VERSION = '20261001a'; // 物品リスト消失対策
+    var APP_VERSION = '20261128b'; // [BUG-23/23b] BP札が消える対策（旧: 20261001a 物品リスト消失対策）
     console.info('🔖 [APP_VERSION] ' + APP_VERSION + ' loaded at ' + new Date().toISOString());
   </script>
 </head>
@@ -4342,6 +4465,9 @@ react-dom/cjs/react-dom-client.production.js:
         if (!draft.inDate)  missing.push("入庫日");
         if (!draft.outDate) missing.push("完成予定日");
         if (!draft.type)    missing.push("修理種別");
+        // [BUG-23] ストール未選択（または削除済みストール）のまま保存すると、ガントのどの行にも
+        //          描画されず「札が消えた」ように見えるため必須化。データは変更しない（入力チェックのみ）
+        if (!draft.stall || !bpStalls.some(function(s){ return s.id === draft.stall; })) missing.push("ストール（行）");
         if (missing.length > 0) {
           setSaveError("【必須項目】" + missing.join(" / "));
           return;
@@ -4569,12 +4695,18 @@ react-dom/cjs/react-dom-client.production.js:
           ),
 
           React.createElement('div', { style:{ marginBottom:12 }},
-            React.createElement('label', { style:lblStyle }, "📍 ストール（行）"),
-            React.createElement('select', { value:draft.stall||"", onChange:e=>setDraft(p=>({...p,stall:e.target.value})), style:inputStyle },
+            React.createElement('label', { style:lblStyle }, "📍 ストール（行）", React.createElement('span', { style:{ color:"#ef4444", marginLeft:3, fontWeight:700, fontSize:11 }}, "*")),
+            /* [BUG-23] 未選択を目立たせる（日付変更で自動解除されたことに気づけるように） */
+            !draft.stall && React.createElement('div', { style:{ fontSize:11, fontWeight:700, color:"#fca5a5", background:"#2a0f0f",
+              border:"1px solid #ef4444", borderRadius:6, padding:"5px 8px", marginBottom:5 }},
+              "⚠ ストールが未選択です。日付が他の札と重なると自動で解除されます。選び直してから保存してください"),
+            React.createElement('select', { value:draft.stall||"", onChange:e=>setDraft(p=>({...p,stall:e.target.value})),
+              style: draft.stall ? inputStyle : { ...inputStyle, border:"1px solid #ef4444" } },
               React.createElement('option',{value:""},"ストール選択"),
               bpStalls.map(s=>{
+                // [BUG-23] 重複判定をドラッグ／空きクリック登録と同じ基準に統一（同じ日で接するのはOK: >= → >）
                 var isBusy = draft.inDate && draft.outDate
-                  ? bpJobs.some(j=>j.id!==draft.id&&j.stall===s.id&&!j.confirmed&&j.inDate<draft.outDate&&j.outDate>=draft.inDate)
+                  ? bpJobs.some(j=>j.id!==draft.id&&j.stall===s.id&&!j.confirmed&&j.inDate<draft.outDate&&j.outDate>draft.inDate)
                   : false;
                 return React.createElement('option',{key:s.id,value:s.id,disabled:isBusy,style:{color:isBusy?"#4b5563":"inherit"}},
                   (isBusy?"❌ ":"✅ ")+s.name+" "+(s.worker?"("+s.worker+")":""));
@@ -4667,7 +4799,7 @@ react-dom/cjs/react-dom-client.production.js:
             React.createElement('label', { style:lblStyle }, "📅 入庫日（開始）", React.createElement('span', { style:{ color:"#ef4444", marginLeft:3, fontWeight:700, fontSize:11 }}, "*")),
             /* 日付 */
             React.createElement('input', { type:"date", value:draft.inDate||"",
-                onChange:e=>{ var newIn=e.target.value; setDraft(p=>{ var out=p.outDate; var stall=p.stall; if(newIn&&out&&stall){ var busy=bpJobs.some(j=>j.id!==p.id&&j.stall===stall&&!j.confirmed&&j.inDate<out&&j.outDate>=newIn); if(busy) stall=""; } return {...p,inDate:newIn,stall}; }); },
+                onChange:e=>{ var newIn=e.target.value; setDraft(p=>{ var out=p.outDate; var stall=p.stall; if(newIn&&out&&stall){ var busy=bpJobs.some(j=>j.id!==p.id&&j.stall===stall&&!j.confirmed&&j.inDate<out&&j.outDate>newIn) /* [BUG-23] 同日接触OKに統一 */; if(busy) stall=""; } return {...p,inDate:newIn,stall}; }); },
                 style:dateInputStyle }),
             /* AM/PM トグル + 時刻入力 */
             React.createElement('div', { style:{ display:"flex", gap:6, alignItems:"center", marginTop:6 }},
@@ -4722,7 +4854,7 @@ React.createElement('select', {
           React.createElement('div', { style:{ marginBottom:12 }},
             React.createElement('label', { style:lblStyle }, "🏁 完成予定日（終了）", React.createElement('span', { style:{ color:"#ef4444", marginLeft:3, fontWeight:700, fontSize:11 }}, "*")),
             React.createElement('input', { type:"date", value:draft.outDate||"",
-                onChange:e=>{ var newOut=e.target.value; setDraft(p=>{ var inD=p.inDate; var stall=p.stall; if(inD&&newOut&&stall){ var busy=bpJobs.some(j=>j.id!==p.id&&j.stall===stall&&!j.confirmed&&j.inDate<newOut&&j.outDate>=inD); if(busy) stall=""; } return {...p,outDate:newOut,stall}; }); },
+                onChange:e=>{ var newOut=e.target.value; setDraft(p=>{ var inD=p.inDate; var stall=p.stall; if(inD&&newOut&&stall){ var busy=bpJobs.some(j=>j.id!==p.id&&j.stall===stall&&!j.confirmed&&j.inDate<newOut&&j.outDate>inD) /* [BUG-23] 同日接触OKに統一 */; if(busy) stall=""; } return {...p,outDate:newOut,stall}; }); },
                 style:dateInputStyle })
           ),
 
@@ -6061,9 +6193,41 @@ React.createElement('select', {
 
       const _bpFbIncoming = React.useRef(false);
       const _bpFirebaseReady = React.useRef(false); // ⚠️ [CRITICAL-01 / BUG-18対策] 削除禁止
+      // [BUG-23] 保存できなかったことを画面に出す（従来は無言で捨てていた）
+      const bpNotSavedMsg = function(text) {
+        setBpOverlapMsg(text);
+        setTimeout(function(){ setBpOverlapMsg(null); }, 3500);
+      };
+      // [BUG-23] bp_jobs は「配列全体の上書き」をやめ、変更した札だけを差分保存する。
+      //   引数 jobs は従来どおり「このPCの bpJobs から作った新しい配列」。
+      //   bpJobs（変更前）と jobs（変更後）を比べ、追加・変更・削除した札だけを
+      //   fbArrayPatch でサーバー上の最新の配列に適用する。
+      //   → このPCの配列が古くても、他PCが追加した札を消さない。
+      //   戻り値: 保存処理を行ったら true、初回受信前で保存しなかったら false
       const saveBpJobs = jobs => {
-        if (!_bpFirebaseReady.current) return; // [修正2] 初回受信前は書かない
-        if (!_bpFbIncoming.current) { setBpJobs(jobs); window.__bpJobs = jobs; window.saveToDb('bp_jobs', jobs); }
+        if (!_bpFirebaseReady.current) { // [修正2] 初回受信前は書かない
+          bpNotSavedMsg("⚠ サーバーと同期中のため保存できませんでした。少し待ってからもう一度操作してください");
+          return false;
+        }
+        // ※ 従来あった「受信直後200msは保存を捨てる」(_bpFbIncoming) 判定は、利用者の操作が
+        //    無言で消える原因になるため外した。差分保存では受信エコーによる上書きループは起きない。
+        var baseById = {};
+        bpJobs.forEach(function(j){ if (j && j.id != null) baseById[j.id] = j; });
+        var nextIds = {}, upserts = [], addIds = [];
+        jobs.forEach(function(j){
+          if (!j || j.id == null) return;
+          nextIds[j.id] = true;
+          if (baseById[j.id] !== j) {            // 新規、または内容を差し替えた札
+            upserts.push(j);
+            if (!baseById[j.id]) addIds.push(j.id);
+          }
+        });
+        var removeIds = bpJobs.filter(function(j){ return j && j.id != null && !nextIds[j.id]; }).map(function(j){ return j.id; });
+        setBpJobs(jobs); window.__bpJobs = jobs;
+        try { localStorage.setItem('bp_jobs', JSON.stringify(jobs)); } catch (e) {}
+        if (upserts.length === 0 && removeIds.length === 0) return true;
+        window.fbArrayPatch('bp_jobs', { upserts: upserts, addIds: addIds, removeIds: removeIds }, 'saveBpJobs');
+        return true;
       };
       const saveBpStalls = stalls => {
         setBpStalls(stalls);
@@ -6075,8 +6239,17 @@ React.createElement('select', {
         if (typeof window.fbOn !== 'function') return;
         window.fbOn('bp_jobs', function(val) {
           _bpFirebaseReady.current = true; // [修正2]
-          if (Array.isArray(val)) { _bpFbIncoming.current = true; setBpJobs(val); window.__bpJobs = val; try { localStorage.setItem('bp_jobs', JSON.stringify(val)); } catch {} /* Firebase受信キャッシュ */ setTimeout(() => { _bpFbIncoming.current = false; }, 200); }
-          else { setBpJobs([]); window.__bpJobs = []; }
+          // [BUG-23 / BUG-20修正A相当] Firebaseは配列をオブジェクト形式や欠番(null)入りで返すことがある。
+          //   Array.isArray だけだと、その瞬間に全札が画面から消え、欠番入りだと描画がエラーになる
+          var arr = Array.isArray(val) ? val
+                  : (val && typeof val === 'object') ? Object.values(val)
+                  : null;
+          if (arr) arr = arr.filter(function(j){ return j && typeof j === 'object'; });
+          if (arr && arr.length > 0) { _bpFbIncoming.current = true; setBpJobs(arr); window.__bpJobs = arr; try { localStorage.setItem('bp_jobs', JSON.stringify(arr)); } catch {} /* Firebase受信キャッシュ */ setTimeout(() => { _bpFbIncoming.current = false; }, 200); }
+          else {
+            // [BUG-23 / BUG-20修正D相当] null/空を受信しても画面を空にしない（既存stateとlocalStorageを維持）
+            console.warn('⚠️ [bp_jobs] Firebaseからnull/空を受信。既存stateを維持');
+          }
         });
         window.fbOn('bp_stalls', function(val) { if (Array.isArray(val)) setBpStalls(val); });
         window.fbOn('bp_workers', function(val) { if (Array.isArray(val)) setBpWorkers(val); });
@@ -6158,7 +6331,22 @@ React.createElement('select', {
                 } : j);
               }
             }
-            window.saveToDb('bp_jobs', prev);
+            // [BUG-23] 従来はここで配列全体を保存していた（札をクリックしただけでも、初回受信前でも書いていた）。
+            //   → 実際に動かした札だけを差分保存する。クリックのみ（変更なし）は何も書かない。
+            const changed = !!moved && (moved.inDate !== dragState.origIn || moved.outDate !== dragState.origOut ||
+              (dragState.type === "move" && moved.stall !== dragState.origStall));
+            if (changed) {
+              // stateの更新関数の中から同期的に受信イベントを起こさないよう、保存は次のタイミングで行う
+              setTimeout(function(){
+                if (!_bpFirebaseReady.current) { // ⚠️ [CRITICAL-01] 初回受信前は書かない
+                  bpNotSavedMsg("⚠ サーバーと同期中のため移動は保存されませんでした。もう一度操作してください");
+                  return;
+                }
+                window.__bpJobs = prev;
+                try { localStorage.setItem('bp_jobs', JSON.stringify(prev)); } catch (err) {}
+                window.fbArrayPatch('bp_jobs', { upserts: [moved] }, 'bpDrag');
+              }, 0);
+            }
             return prev;
           });
           setDragState(null);
@@ -7930,6 +8118,36 @@ React.createElement('select', {
           pointerEvents:"none"
         }}, bpOverlapMsg),
 
+        /* ── [BUG-23] ボードに表示されていない札の救済表示（表示のみ・データは変更しない） ──
+           ストール未選択／削除済みストール／日付欠落の札はガントのどの行にも描画されないため、
+           ここに一覧表示し、タップで編集モーダルを開いてストールを選び直せるようにする */
+        (function(){
+          var hidden = bpJobs.filter(function(j){
+            return j && !j.confirmed &&
+              (!j.inDate || !j.outDate || !bpStalls.some(function(s){ return s.id === j.stall; }));
+          });
+          if (hidden.length === 0) return null;
+          return React.createElement('div', { style:{
+            position:"fixed", left:16, bottom:16, zIndex:1400, maxWidth:460,
+            background:"#1a1203", border:"1px solid #f59e0b", borderRadius:10,
+            padding:"10px 12px", boxShadow:"0 4px 24px rgba(245,158,11,.25)" }},
+            React.createElement('div', { style:{ fontSize:12, fontWeight:800, color:"#fbbf24", marginBottom:3 }},
+              "⚠ ボードに表示されていない札 " + hidden.length + "件（ストール未割り当て）"),
+            React.createElement('div', { style:{ fontSize:10, color:"#fcd34d", marginBottom:7 }},
+              "札をタップ → ストールを選んで保存すると、ボードに戻ります"),
+            React.createElement('div', { style:{ display:"flex", flexWrap:"wrap", gap:6, maxHeight:130, overflowY:"auto" }},
+              hidden.map(function(j){
+                return React.createElement('button', { key:"bp-hidden-"+j.id,
+                  onClick:function(){ setModalJob({...j}); },
+                  style:{ background:"#2a1f06", border:"1px solid #f59e0b88", borderRadius:6, color:"#fde68a",
+                    fontSize:11, fontWeight:700, padding:"5px 9px", cursor:"pointer", textAlign:"left" }},
+                  (j.plate || "(未入力)") + "　" + (j.owner || "") +
+                  (j.inDate ? "　" + j.inDate.slice(5) + "〜" + (j.outDate || "").slice(5) : ""));
+              })
+            )
+          );
+        })(),
+
         /* ── 車両追加・編集モーダル ── */
         modalJob && React.createElement(BPJobModal, {
           job: modalJob,
@@ -7942,18 +8160,18 @@ React.createElement('select', {
               j.id !== draft.id &&
               j.stall === draft.stall &&
               !j.confirmed &&
-              j.inDate < draft.outDate && j.outDate >= draft.inDate
+              j.inDate < draft.outDate && j.outDate > draft.inDate /* [BUG-23] ドラッグと同じ基準に統一（同日接触OK） */
             );
             if (conflict.length > 0) {
               setBpOverlapMsg("⚠ すでに予定が入っているため登録できません");
               setTimeout(() => setBpOverlapMsg(null), 2000);
               return;
             }
-            if (draft.id) {
-              saveBpJobs(bpJobs.map(j => j.id===draft.id ? draft : j));
-            } else {
-              saveBpJobs([...bpJobs, { ...draft, id: Date.now().toString(), createdAt: new Date().toISOString() }]);
-            }
+            // [BUG-23] 保存できなかった場合（同期前など）はモーダルを閉じず、入力内容を残す
+            var saved = draft.id
+              ? saveBpJobs(bpJobs.map(j => j.id===draft.id ? draft : j))
+              : saveBpJobs([...bpJobs, { ...draft, id: Date.now().toString(), createdAt: new Date().toISOString() }]);
+            if (!saved) return;
             setModalJob(null);
           },
           onDelete: id => {
@@ -12251,6 +12469,7 @@ bp_start = content.find('function BPBoard({ boardJobs })')
 bp_end = content.find('
     function ', bp_start + 100)
 bp_code = content[bp_start:bp_end]
+bp_code_all = content[content.find('function BPJobModal('):bp_end]
 comment_match = re.search(r'(COMMENT_OPEN
 ={40,}[\s\S]*?={40,}
 COMMENT_CLOSE)', content)
@@ -12283,6 +12502,13 @@ checks = {
     'BPjobs初回書込み防止':            '_bpFbIncoming' in content,
     'BPstalls Firebase同期':           "localStorage.setItem('bp_stalls'" in content,
     'BP強制削除なし':                  "fbSet('bp_jobs', [])" not in code,
+    'BPストール必須(BUG-23)':          'missing.push("ストール（行）")' in content,
+    'BP非表示札の救済表示(BUG-23)':    'bp-hidden-' in content,
+    'BP差分保存fbArrayPatch(BUG-23b)': 'window.fbArrayPatch = function' in content,
+    'BP保存は差分のみ(BUG-23b)':       "window.fbArrayPatch('bp_jobs'" in content,
+    'BPクリックのみは書かない(BUG-23b)': "}, 'bpDrag');" in content,
+    'BP受信オブジェクト形式対応(BUG-23b)': "[bp_jobs] Firebaseからnull/空を受信" in content,
+    'BP重複判定の統一(FIX-13)':        'j.outDate>=draft.inDate' not in bp_code_all,
     # ===== バグ修正 =====
     '販売ブラックアウト修正':          'catch {} if' in code,
     # ===== スタッフ名 =====
@@ -12405,6 +12631,8 @@ print(f'\n{len(checks)}項目 {"全部OK!" if all_ok else "❌ 抜けあり"}')
 
 ■ Firebase関数（fbOnceは存在しない）
   使えるのは fbSet / fbOn / fbOff の3つのみ。
+  （追加済みの専用関数: fbSafeWrite[BUG-20] / fbSetChild[BUG-22] / fbArrayPatch[BUG-23b]。
+    bp_jobs の保存は必ず saveBpJobs または fbArrayPatch を通すこと。配列全体の上書きは禁止）
   fbOnceは存在しないので絶対に使わないこと。
 
 ■ DONE_STATUSESの定義（4つ必須）
