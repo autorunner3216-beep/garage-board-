@@ -609,6 +609,17 @@
   データ: tire_stock_closed/<YYYY-MM-DD> = 'closed' または 'open'（新規キー。fbSetChild で1日ずつ）。
         毎週火曜・第1と第3の水曜の決まりは、これまでどおりコード内の TIRE_CLOSED。
   マーカー: コード内 [FEAT-30]
+[FEAT-31] 価格表の金額が「卸価格」か「そのまま売値」かを、価格表ごとに持つ（2026-12-03）
+  背景: ブリヂストン以外の価格表は、載っている金額が売値だった。これまでは全部を卸価格として扱い、
+        メーカー希望小売価格が無い商品に掛け率（1.4）をかけていたため、売値が高く出ていた。
+  変更: ・価格表に priceKind（'cost'=卸価格 / 'sell'=そのまま売値）を持たせる。無ければメーカーで決める
+          （ブリヂストンは卸価格、ほかは売値）。保存済みの価格表は書き換えなくても、この決まりで正しく出る。
+        ・売値の価格表: 金額をそのまま売値にする（掛け率をかけない・100円単位の切り上げもしない）。
+          「卸」の表示、スタッフ用の卸価格・粗利は出さない。見積もりに保存する cost も 0。
+        ・卸価格の価格表（ブリヂストン）: これまでどおり。
+        ・取り込みの確認画面と「いま登録されている価格表」で、扱いを切り替えられる。
+          切り替えは、その価格表の priceKind だけを書く（fbSetChild で tire_lists/<id>/priceKind）。金額には触らない。
+  マーカー: コード内 [FEAT-31]
 
 [FEAT-05] タイヤ見積もり：商品の評価の自動調査と3回読み（2026-11-29・ユーザー承認済み）
   方針: 評価は人が入力しない（ユーザー指定）。AIがメーカーの公式サイトをウェブ検索して調べ、
@@ -1089,7 +1100,7 @@
 
     // ── APP_VERSION: 旧コード判定用 ──
     // 次回データ消失時にF12コンソールでこのバージョンが出ていなければ旧キャッシュが原因
-    var APP_VERSION = '20261201g'; // [FEAT-04/05/07/08/09/10/11/12/13/14/15] タイヤ見積もり・商品の評価の自動調査（旧: 20261128b BP札が消える対策）
+    var APP_VERSION = '20261203a'; // [FEAT-04/05/07/08/09/10/11/12/13/14/15] タイヤ見積もり・商品の評価の自動調査（旧: 20261128b BP札が消える対策）
     console.info('🔖 [APP_VERSION] ' + APP_VERSION + ' loaded at ' + new Date().toISOString());
   </script>
 </head>
@@ -9851,7 +9862,15 @@ React.createElement('select', {
     function tireNorm(v) { return String(v == null ? '' : v).replace(/\s+/g, '').toUpperCase(); }
     function tireNormProduct(v) { return tireNorm(v).replace(/チューブレス|ﾁｭｰﾌﾞﾚｽ/g, '').replace(/^[AB]\)/, '').replace(/Ⅱ/g, 'II').replace(/Ⅲ/g, 'III').replace(/[-‐―—]/g, ''); }
     // 売値: メーカー希望小売価格があればそれ。無ければ 卸×掛け率 を100円単位に切り上げ
+    // [FEAT-31] 価格表の金額が「卸価格」か「売値」か。価格表に priceKind があればそれ、無ければメーカーで決める
+    //  （ブリヂストンの価格表は卸価格とメーカー希望小売価格。ほかのメーカーの価格表は、金額がそのまま売値）
+    function tireListKind(L) {
+      if (L && (L.priceKind === 'sell' || L.priceKind === 'cost')) return L.priceKind;
+      return /ブリヂストン|ブリジストン|BRIDGESTONE/i.test(String((L && L.maker) || '')) ? 'cost' : 'sell';
+    }
+    function tireCost(item) { return item && !item.sellOnly ? tireNum(item.w) : 0; }   // 卸価格が分かるときだけ（売値の価格表では 0）
     function tireSell(item, rate) {
+      if (item.sellOnly) return tireNum(item.w) > 0 ? tireNum(item.w) : tireNum(item.l);   // 売値の価格表: 金額をそのまま売値にする（掛け率をかけない）
       if (tireNum(item.l) > 0) return tireNum(item.l);
       return Math.ceil(Math.round(tireNum(item.w) * tireNum(rate)) / 100) * 100;
     }
@@ -10452,7 +10471,7 @@ React.createElement('select', {
         var out = [];
         Object.keys(lists).forEach(function (id) {
           var L = lists[id]; if (!L) return;
-          tireListItems(L).forEach(function (it, i) { out.push({ key: id + '#' + i, pk: tireProdKey(L.maker, it.b, it.p), maker: L.maker || '', season: it.ss === 'w' ? 'winter' : (L.season || 'summer'), asOf: L.asOf || '', s: it.s, base: tireBase(it.s), b: it.b || '', p: it.p || '', c: it.c || '', m: tireMarks(it.m), w: tireNum(it.w), l: tireNum(it.l) }); });
+          tireListItems(L).forEach(function (it, i) { out.push({ key: id + '#' + i, pk: tireProdKey(L.maker, it.b, it.p), maker: L.maker || '', sellOnly: tireListKind(L) === 'sell', season: it.ss === 'w' ? 'winter' : (L.season || 'summer'), asOf: L.asOf || '', s: it.s, base: tireBase(it.s), b: it.b || '', p: it.p || '', c: it.c || '', m: tireMarks(it.m), w: tireNum(it.w), l: tireNum(it.l) }); });
         });
         // [FEAT-21] 手入力で登録した在庫タイヤ（価格表に無いもの）も、見積もりの一覧に出す
         Object.keys(stock).forEach(function (id) {
@@ -10523,14 +10542,15 @@ React.createElement('select', {
         function sameTire(it, maker, size, code, product) { return it.maker === maker && it.s === size && (it.c || '') === (code || '') && [it.b, it.p].filter(Boolean).join(' ') === product; }
         function sameAsX(it) { return it.key === X.key || sameTire(it, X.maker, X.size, X.code, X.product); }
         function sameAsMain(it) { return !!picked && (it.key === picked.key || sameTire(it, picked.maker, picked.s, picked.c, [picked.b, picked.p].filter(Boolean).join(' '))); }
-        function xToItem(x) { var hasBP = !!(x.b || x.p), b = hasBP ? (x.b || '') : '', pp = hasBP ? (x.p || '') : (x.product || ''); return { key: x.key || ('x' + (x.code || x.product || '')), maker: x.maker, season: x.season || 'summer', s: x.size, base: tireBase(x.size), b: b, p: pp, c: x.code || '', w: tireNum(x.cost), l: tireNum(x.l), pk: tireProdKey(x.maker, b, pp) }; }
-        var margin = picked && !isSet ? (tireNum(unit) - picked.w) * c.qty + (X ? (tireNum(X.unit) - tireNum(X.cost)) * c.xqty : 0) - Math.round(c.disc / (1 + tireNum(settings.tax) / 100)) : 0;
+        function xToItem(x) { var hasBP = !!(x.b || x.p), b = hasBP ? (x.b || '') : '', pp = hasBP ? (x.p || '') : (x.product || ''); return { key: x.key || ('x' + (x.code || x.product || '')), maker: x.maker, season: x.season || 'summer', s: x.size, base: tireBase(x.size), b: b, p: pp, c: x.code || '', w: x.w != null ? tireNum(x.w) : tireNum(x.cost), sellOnly: !!x.sellOnly, l: tireNum(x.l), pk: tireProdKey(x.maker, b, pp) }; }
+        var pCost = picked && !isSet ? tireCost(picked) : 0, xCost = X ? tireNum(X.cost) : 0, costKnown = pCost > 0 && (!X || xCost > 0);   // [FEAT-31] 卸価格が分かるタイヤだけ粗利を出す
+        var margin = picked && !isSet ? (tireNum(unit) - pCost) * c.qty + (X ? (tireNum(X.unit) - xCost) * c.xqty : 0) - Math.round(c.disc / (1 + tireNum(settings.tax) / 100)) : 0;
         function buildEstimate() {
           return JSON.parse(JSON.stringify(Object.assign({}, e, {
             id: f.id || ('e' + Date.now()), createdAt: f.createdAt || new Date().toISOString(),
             name: f.name, car: f.car, plate: f.plate, staff: f.staff, memo: f.memo,
             size: isSet ? '' : (picked && picked.s ? picked.s : f.size), maker: isSet ? '' : (picked ? picked.maker : ''), product: isSet ? '' : (picked ? [picked.b, picked.p].filter(Boolean).join(' ') : ''),
-            code: picked && !isSet ? picked.c : '', cost: picked && !isSet ? picked.w : 0, season: picked && !isSet ? picked.season : '',
+            code: picked && !isSet ? picked.c : '', cost: picked && !isSet ? tireCost(picked) : 0, season: picked && !isSet ? picked.season : '',
             setMemo: f.setMemo, wheelName: f.wheelName, grand: c.grand })));
         }
         function canOutput() {
@@ -10630,7 +10650,7 @@ React.createElement('select', {
                       if (picked && X) { flash('⚠ 選べるのは2種類までです。先にどちらかのチェックを外してください'); return; }
                       if (picked) {          // 2つ目にチェック → いまの1つを「1種類目」に控える
                         var q2 = f.qty === 4 ? 2 : f.qty;   // 4本のままなら 2本＋2本 にして始める
-                        up({ extra: { key: picked.key || '', maker: picked.maker, season: picked.season || 'summer', size: picked.s || f.size, b: picked.b || '', p: picked.p || '', l: tireNum(picked.l), product: [picked.b, picked.p].filter(Boolean).join(' '), code: picked.c || '', cost: tireNum(picked.w), unit: tireNum(unit), qty: q2, fit: tireNum(e.fit) },
+                        up({ extra: { key: picked.key || '', maker: picked.maker, season: picked.season || 'summer', size: picked.s || f.size, b: picked.b || '', p: picked.p || '', l: tireNum(picked.l), product: [picked.b, picked.p].filter(Boolean).join(' '), code: picked.c || '', cost: tireCost(picked), w: tireNum(picked.w), sellOnly: !!picked.sellOnly, unit: tireNum(unit), qty: q2, fit: tireNum(e.fit) },
                           qty: q2, pickKey: it.key, frozen: it, unit: null, fit: null });
                         return;
                       }
@@ -10654,9 +10674,9 @@ React.createElement('select', {
                         h('span', { 'aria-hidden': 'true', style: { display: 'block', fontSize: 13, letterSpacing: 2, color: '#fbbf24' } }, sc.dots),
                         h('span', { style: { display: 'block', fontSize: 12, fontWeight: 700, color: '#f8fafc' } }, sc.word)); })),
                     h('span', { style: { flex: '0 0 120px', textAlign: 'right' } },
-                      h('span', { style: { display: 'block', fontSize: 11, color: C.sub } }, it.l ? 'メーカー希望' : '卸 × ' + settings.rate),
+                      h('span', { style: { display: 'block', fontSize: 11, color: C.sub } }, it.sellOnly ? '売値' : it.l ? 'メーカー希望' : '卸 × ' + settings.rate),
                       h('span', { style: { display: 'block', fontSize: 19, fontWeight: 900, color: '#f8fafc' } }, tireYen(tireSell(it, settings.rate))),
-                      f.showCost && h('span', { style: { display: 'block', fontSize: 12, fontWeight: 700, color: '#7dd3fc' } }, '卸 ' + tireYen(it.w))),
+                      (f.showCost && tireCost(it) > 0) && h('span', { style: { display: 'block', fontSize: 12, fontWeight: 700, color: '#7dd3fc' } }, '卸 ' + tireYen(it.w))),
                     // [FEAT-17] 複数銘柄モードでは、行の右端にチェック欄を出す（ふつうのときは「選択中」の文字）
                     multiOn ? h('span', { 'aria-hidden': 'true', 'data-check': on ? '1' : '0', style: { flex: '0 0 32px', width: 32, height: 32, marginLeft: 12, borderRadius: 6, border: '2px solid ' + (on ? C.amber : '#64748b'), background: on ? C.amber : 'transparent', color: '#1c1917', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 20, fontWeight: 900, lineHeight: 1 } }, on ? '✓' : '')
                       : h('span', { style: { flex: '0 0 56px', textAlign: 'right', fontSize: 13, fontWeight: 700, color: '#fbbf24' } }, on ? '選択中' : ''));
@@ -10703,7 +10723,7 @@ h('div', null,
                   var unitRow =
 h('div', { style: { display: 'flex', alignItems: 'center', gap: 10 } },
                   h('label', { htmlFor: 'tire-unit', style: { flex: '1 1 auto', fontSize: 14 } }, isSet ? 'セットの金額' : '売値',
-                    h('span', { style: { color: C.sub, fontSize: 12 } }, '　' + (isSet ? (f.setMode === 'all' ? c.qty + '本セットの合計・税抜・手入力' : '1本・税抜・手入力') : picked && !picked.l ? '1本・税抜（卸 × ' + settings.rate + '・書き換え可）' : '1本・税抜（メーカー希望小売価格・書き換え可）'))),
+                    h('span', { style: { color: C.sub, fontSize: 12 } }, '　' + (isSet ? (f.setMode === 'all' ? c.qty + '本セットの合計・税抜・手入力' : '1本・税抜・手入力') : picked && picked.sellOnly ? '1本・税抜（価格表の金額・書き換え可）' : picked && !picked.l ? '1本・税抜（卸 × ' + settings.rate + '・書き換え可）' : '1本・税抜（メーカー希望小売価格・書き換え可）'))),
                   h('input', { id: 'tire-unit', type: 'number', min: 0, step: 100, value: unit, placeholder: '金額を入力', onChange: function (ev) { up(isSet ? { setPrice: ev.target.value } : { unit: ev.target.value }); }, style: Object.assign({}, inp, { width: 112, textAlign: 'right' }) }),
                   h('div', { style: { flex: '0 0 88px', textAlign: 'right', fontSize: 15 } }, tireYen(c.main)));
                   if (!X) return h(React.Fragment, null, nameBlock, unitRow);
@@ -10758,12 +10778,12 @@ h('div', { style: { display: 'flex', alignItems: 'center', gap: 10 } },
               h('div', null,
                 h('label', { htmlFor: 'tire-memo', style: { display: 'block', fontSize: 13, fontWeight: 700, color: '#cbd5e1', marginBottom: 4 } }, '備考（任意・見積書に印刷されます）'),
                 h('textarea', { id: 'tire-memo', rows: 3, value: f.memo, placeholder: '例：作業は30分ほどです。ご予約はお電話で承ります。', onChange: function (ev) { up({ memo: ev.target.value }); }, style: Object.assign({}, inp, { height: 'auto', width: '100%', padding: '10px 12px', lineHeight: 1.6, resize: 'vertical' }) })),
-              (f.showCost && picked && !isSet) && h('div', { id: 'tire-staff-box', style: { background: '#0c2a3a', border: '1px solid #38bdf8', borderRadius: 8, padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 6, fontSize: 14 } },
+              (f.showCost && picked && !isSet && (pCost > 0 || xCost > 0)) && h('div', { id: 'tire-staff-box', style: { background: '#0c2a3a', border: '1px solid #38bdf8', borderRadius: 8, padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 6, fontSize: 14 } },
                 h('div', { style: { fontSize: 12, fontWeight: 700, color: '#7dd3fc' } }, 'スタッフ用（見積書には印刷されません）'),
-                X && h('div', { style: { display: 'flex', justifyContent: 'space-between' } }, h('span', null, '1種類目の卸価格（1本・税抜）'), h('span', null, tireYen(tireNum(X.cost)))),
-                h('div', { style: { display: 'flex', justifyContent: 'space-between' } }, h('span', null, (X ? '2種類目の' : '') + '卸価格（1本・税抜）'), h('span', null, tireYen(picked.w))),
-                h('div', { style: { display: 'flex', justifyContent: 'space-between', fontWeight: 700 } }, h('span', null, 'タイヤの粗利（' + c.allQty + '本分・値引き後・税抜換算）'), h('span', null, tireYen(margin))),
-                margin < 0 && h('div', { style: { fontSize: 13, fontWeight: 700, color: '#fca5a5' } }, '値引き後のタイヤ代が卸価格を下回っています。金額を確認してください。')),
+                (X && xCost > 0) && h('div', { style: { display: 'flex', justifyContent: 'space-between' } }, h('span', null, '1種類目の卸価格（1本・税抜）'), h('span', null, tireYen(xCost))),
+                pCost > 0 && h('div', { style: { display: 'flex', justifyContent: 'space-between' } }, h('span', null, (X ? '2種類目の' : '') + '卸価格（1本・税抜）'), h('span', null, tireYen(pCost))),
+                costKnown && h('div', { style: { display: 'flex', justifyContent: 'space-between', fontWeight: 700 } }, h('span', null, 'タイヤの粗利（' + c.allQty + '本分・値引き後・税抜換算）'), h('span', null, tireYen(margin))),
+                (costKnown && margin < 0) && h('div', { style: { fontSize: 13, fontWeight: 700, color: '#fca5a5' } }, '値引き後のタイヤ代が卸価格を下回っています。金額を確認してください。')),
               // [FEAT-21] 選んだタイヤの店の在庫（スタッフ用。見積書には印刷されません）
               (picked && !isSet && picked.key !== 'saved' && String(picked.key).indexOf('x') !== 0) && h('div', { id: 'tire-stock-box', style: { background: '#0f2417', border: '1px solid #22c55e', borderRadius: 8, padding: '10px 14px', display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10, fontSize: 14 } },
                 h('div', null, h('div', { style: { fontSize: 12, fontWeight: 700, color: '#86efac' } }, '店の在庫（見積書には印刷されません）'), h('div', { style: { fontSize: 13, color: '#cbd5e1' } }, [picked.maker, picked.b, picked.p].filter(Boolean).join(' ') + '　' + picked.s)),
@@ -11042,7 +11062,7 @@ h('div', { style: { display: 'flex', alignItems: 'center', gap: 10 } },
           var out = {};
           Object.keys(TIRE_DEFAULTS).forEach(function (k) { out[k] = typeof TIRE_DEFAULTS[k] === 'number' ? tireNum(d[k]) : String(d[k] == null ? '' : d[k]); });
           if (settings.domains) out.domains = JSON.parse(JSON.stringify(settings.domains));   // [FEAT-05] メーカー公式サイトの設定を引き継ぐ
-          if (out.rate <= 0 || out.keepMonths < 1 || out.fitUpto <= 0) { flash('⚠ 掛け率・保存期間・基本インチには1以上の数字を入れてください'); return; }
+          if (out.rate <= 0 || out.keepMonths < 1 || out.fitUpto <= 0) { flash('⚠ 掛け率は 0 より大きい数字を入れてください（卸価格をそのまま売値にするなら 1）。保存期間と基本インチは 1 以上にしてください'); return; }
           window.fbSet('tire_settings', out, 0);
           try { localStorage.setItem('openai_api_key', apiKey.trim()); } catch (e) {}
           setSd(null); flash('✅ 設定を保存しました。新しく作る見積もりから使われます');
@@ -11054,7 +11074,7 @@ h('div', { style: { display: 'flex', alignItems: 'center', gap: 10 } },
               h('div', { style: { fontSize: 16, fontWeight: 900 } }, '組み替え工賃'),
               numField('fitUpto', '基本料金にするインチ（ここまで同じ金額）', 'インチ', 1), numField('fitBase', '基本料金', '円', 100), numField('fitStep', '1インチ上がるごとの加算', '円', 100),
               h('div', { style: { borderTop: '1px solid ' + C.line, paddingTop: 14, fontSize: 16, fontWeight: 900 } }, 'そのほかの料金'),
-              numField('rate', '希望小売価格がない商品の掛け率（卸価格 × この数字）', '倍', 0.05), numField('waste', '廃タイヤ料', '円', 10), numField('valve', 'バルブ交換', '円', 10), numField('tax', '消費税率', '%', 1), numField('keepMonths', '見積もりを残す期間', 'か月', 1), numField('lkPerBrand', '評価を自動で調べる商品数（ブランドごとの上位）', '商品', 1), numField('lkPerMaker', '同上（ブランドの無い商品・メーカーごとの上位）', '商品', 1),
+              numField('rate', '希望小売価格がない商品の掛け率（卸価格 × この数字。金額が卸価格の価格表にだけ使います）', '倍', 0.05), numField('waste', '廃タイヤ料', '円', 10), numField('valve', 'バルブ交換', '円', 10), numField('tax', '消費税率', '%', 1), numField('keepMonths', '見積もりを残す期間', 'か月', 1), numField('lkPerBrand', '評価を自動で調べる商品数（ブランドごとの上位）', '商品', 1), numField('lkPerMaker', '同上（ブランドの無い商品・メーカーごとの上位）', '商品', 1),
               h('div', { style: { fontSize: 13, color: C.sub } }, '掛け率の例：卸 8,300円 × ' + tireNum(d.rate) + ' ＝ ' + tireYen(Math.round(8300 * tireNum(d.rate))) + ' → 100円単位に切り上げて売値 ' + tireYen(tireSell({ w: 8300 }, d.rate)) + '（税抜）。全メーカー共通です。')),
             h('div', { style: Object.assign({}, card, { flex: '1 1 300px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 8 }) },
               h('div', { style: { fontSize: 16, fontWeight: 900 } }, 'この設定だと工賃はこうなります'),
@@ -11324,6 +11344,7 @@ h('div', { style: { display: 'flex', alignItems: 'center', gap: 10 } },
         var rows = imp.rows || [], flagged = rows.filter(function (r) { return r.st !== 'ok'; }), open = flagged.filter(function (r) { return !r.fixed && !r.ex; });
         var useRows = rows.filter(function (r) { return !r.ex && r.fixed && r.s && r.w; });
         var listId = tireListId(imp.maker, imp.season), cur = lists[listId];
+        var impKind = tireListKind({ maker: imp.maker, priceKind: imp.priceKind });   // [FEAT-31] この価格表の金額は卸価格か売値か（メーカーから決め、確認画面で変えられる）
         function upRow(id, patch) { upImp(function (p) { return { rows: p.rows.map(function (r) { return r.id === id ? Object.assign({}, r, patch) : r; }) }; }); }
         function confirmImport() {
           if (!String(imp.maker || '').trim()) { flash('⚠ メーカー名を入れてください'); return; }
@@ -11333,7 +11354,7 @@ h('div', { style: { display: 'flex', alignItems: 'center', gap: 10 } },
           var label = imp.maker + '・' + TIRE_SEASON_LABEL[imp.season];
           var text = label + ' の価格表を ' + useRows.length + ' 件で' + (cur ? '入れ替えます。\n（いまの価格表: ' + (cur.asOf || '日付なし') + '・' + tireListItems(cur).length + ' 件）\n入れ替えると前の価格には戻せません。' : '新しく登録します。') + '\nよろしいですか？';
           if (!confirm(text)) return;
-          var obj = JSON.parse(JSON.stringify({ maker: String(imp.maker).trim(), season: imp.season, asOf: imp.asOf || '', importedAt: new Date().toISOString(), fileName: imp.fileName || '',
+          var obj = JSON.parse(JSON.stringify({ priceKind: impKind, maker: String(imp.maker).trim(), season: imp.season, asOf: imp.asOf || '', importedAt: new Date().toISOString(), fileName: imp.fileName || '',
             items: useRows.map(function (r) { var o = { s: r.s, b: r.b, p: r.p, c: r.c, w: r.w }; if (r.l) o.l = r.l; if (r.m) o.m = r.m; if (r.win && imp.season !== 'winter') o.ss = 'w'; return o; }) }));   // [FEAT-19] 夏用の価格表に混じった冬タイヤの行には ss:'w' を付ける
           window.fbSetChild('tire_lists', listId, obj);
           var left = (window.__tireJobs || []).length - 1;
@@ -11385,6 +11406,7 @@ h('div', { style: { display: 'flex', alignItems: 'center', gap: 10 } },
                 h('div', { style: { flex: '1 1 220px' } }, h('label', { htmlFor: 'tire-imp-maker', style: { display: 'block', fontSize: 13, fontWeight: 700, color: '#cbd5e1', marginBottom: 4 } }, 'メーカー'),
                   h('input', { id: 'tire-imp-maker', list: 'tire-makers', value: imp.maker, placeholder: '例：ブリヂストン', onChange: function (ev) { upImp({ maker: ev.target.value }); }, style: Object.assign({}, inp, { width: '100%', height: 48, fontSize: 16 }) }),
                   h('datalist', { id: 'tire-makers' }, makers.map(function (m) { return h('option', { key: m, value: m }); }))),
+                h('div', null, lab('この価格表の金額'), h('div', { style: { display: 'flex', gap: 8 } }, [['sell', 'そのまま売値'], ['cost', '卸価格']].map(function (o) { return h('button', { key: o[0], 'data-imp-kind': o[0], onClick: function () { upImp({ priceKind: o[0] }); }, style: chip(impKind === o[0]) }, o[1]); }))),
                 h('div', null, lab('種類'), h('div', { style: { display: 'flex', gap: 8 } }, [['summer', '夏用'], ['winter', '冬用']].map(function (s) { return h('button', { key: s[0], onClick: function () { upImp({ season: s[0] }); }, style: chip(imp.season === s[0], { minHeight: 48 }) }, s[1]); }))),
                 h('div', { style: { flex: '1 1 200px' } }, h('label', { htmlFor: 'tire-imp-asof', style: { display: 'block', fontSize: 13, fontWeight: 700, color: '#cbd5e1', marginBottom: 4 } }, '価格の基準日'),
                   h('input', { id: 'tire-imp-asof', value: imp.asOf, placeholder: '例：2026年9月1日', onChange: function (ev) { upImp({ asOf: ev.target.value }); }, style: Object.assign({}, inp, { width: '100%', height: 48, fontSize: 16 }) }))),
@@ -11433,7 +11455,7 @@ h('div', { style: { display: 'flex', alignItems: 'center', gap: 10 } },
                     h('input', { 'aria-label': 'サイズ', value: r.s, onChange: function (ev) { upRow(r.id, { s: ev.target.value }); }, style: Object.assign({}, si, { width: 170 }) }),
                     h('input', { 'aria-label': 'ブランド', value: r.b, onChange: function (ev) { upRow(r.id, { b: ev.target.value }); }, style: Object.assign({}, si, { width: 110 }) }),
                     h('input', { 'aria-label': '商品名', value: r.p, onChange: function (ev) { upRow(r.id, { p: ev.target.value }); }, style: Object.assign({}, si, { width: 170 }) }),
-                    h('span', { style: { fontSize: 12, color: C.sub } }, '卸'),
+                    h('span', { style: { fontSize: 12, color: C.sub } }, impKind === 'sell' ? '売値' : '卸'),
                     h('input', { 'aria-label': '卸価格', type: 'number', value: r.w || '', onChange: function (ev) { upRow(r.id, { w: tireNum(ev.target.value) }); }, style: Object.assign({}, si, { width: 100, textAlign: 'right' }) }),
                     h('span', { style: { fontSize: 12, color: C.sub } }, 'メ希'),
                     h('input', { 'aria-label': 'メーカー希望小売価格', type: 'number', value: r.l || '', onChange: function (ev) { upRow(r.id, { l: tireNum(ev.target.value) }); }, style: Object.assign({}, si, { width: 100, textAlign: 'right' }) }),
@@ -11475,7 +11497,15 @@ h('div', { style: { display: 'flex', alignItems: 'center', gap: 10 } },
                 return h('div', { key: id, style: { padding: '10px 0', borderBottom: '1px solid ' + C.line } },
                   h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center', justifyContent: 'space-between' } },
                     h('div', null, h('div', { style: { fontWeight: 700 } }, (L.maker || '') + '　' + (TIRE_SEASON_LABEL[L.season] || '')), h('div', { style: { fontSize: 12, color: C.sub } }, (L.asOf || '日付なし') + '　' + items.length + '件' + (wN ? '（うち冬タイヤ ' + wN + ' 件）' : '') + '　取り込み日 ' + tireDateJa(L.importedAt))),
-                    h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8 } },
+                    h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' } },
+                      // [FEAT-31] この価格表の金額の扱い（卸価格 / そのまま売値）。押すと、その価格表の priceKind だけを書き換える
+                      h('span', { style: { fontSize: 12, color: C.sub } }, '金額：'),
+                      [['sell', 'そのまま売値'], ['cost', '卸価格']].map(function (o) { var onK = tireListKind(L) === o[0]; return h('button', { key: o[0], 'data-kind': id + ':' + o[0], 'data-on': onK ? '1' : '0', onClick: function () {
+                          if (onK) return;
+                          if (!ready.current.lists) { flash('⚠ サーバーと同期中です。少し待ってからもう一度押してください'); return; }
+                          if (!confirm((L.maker || '') + ' の価格表の金額を「' + o[1] + '」として扱います。\n' + (o[0] === 'sell' ? '価格表の金額がそのまま売値になり、卸価格と粗利は表示されなくなります。' : '価格表の金額を卸価格として扱い、メーカー希望小売価格が無い商品は掛け率をかけて売値にします。') + '\n価格表の金額そのものは変わりません。よろしいですか？')) return;
+                          window.fbSetChild('tire_lists', id + '/priceKind', o[0]);
+                        }, style: chip(onK, { minHeight: 40, padding: '0 12px', fontSize: 13 }) }, o[1]); }),
                       L.season !== 'winter' && h('button', { 'data-ws-open': id, onClick: function () { if (ed) setWsEdit(null); else openEditor(); }, style: ghost({ borderColor: '#38bdf8', color: '#7dd3fc' }) }, ed ? '閉じる' : '冬タイヤの商品を選ぶ'),
                       h('button', { onClick: function () { if (confirm((L.maker || '') + '・' + (TIRE_SEASON_LABEL[L.season] || '') + ' の価格表を削除しますか？\n削除すると元に戻せません。保存済みの見積もりは残ります。')) window.fbSetChild('tire_lists', id, null); }, style: ghost({ color: '#fca5a5', borderColor: '#7f1d1d' }) }, 'この価格表を削除'))),
                   // [FEAT-19] 夏と冬が一緒に入っている価格表で、冬タイヤの商品にチェックを入れる
